@@ -3,7 +3,6 @@ import logging
 import asyncio
 import signal
 from typing import Dict
-from copy import deepcopy
 
 import ipaddress
 
@@ -16,60 +15,33 @@ from channels.layers import get_channel_layer
 from django.conf import settings
 from django.apps import apps
 
-import psycopg
+from dispatcherd.brokers import get_broker
 
 from awx.main.analytics.broadcast_websocket import (
     RelayWebsocketStats,
     RelayWebsocketStatsManager,
 )
-from ansible_base.lib.mssql.notify import get_sql_server_notify_conn_string
-from awx.main.dispatch import pg_bus_conn
+from awx.main.dispatch.config import get_dispatcherd_config
 
 logger = logging.getLogger('awx.main.wsrelay')
 
 HEARTBEAT_CHANNEL = "web_ws_heartbeat"
 
 
-def _is_mssql() -> bool:
-    from awx.main.dispatch.config import MSSQL_ENGINE
+def heartbeat_broker(**overrides):
+    """Return a dispatcherd broker for the web_ws_heartbeat channel.
 
-    return settings.DATABASES["default"]["ENGINE"] == MSSQL_ENGINE
-
-
-def publish_ws_heartbeat(payload: str, *, new_connection: bool = False) -> None:
-    """Publish a web_ws_heartbeat beacon on the configured database vendor.
-
-    PostgreSQL keeps the pg_notify path and its connection semantics
-    exactly: the beacon rides Django's persistent connection —
-    ``pg_bus_conn``'s own default and what the old beacon loop used
-    every beat — and the same connection serves the SIGTERM offline
-    notice. ``new_connection`` exists for parity with ``pg_bus_conn``.
-
-    On SQL Server there is no raw NOTIFY transport — the channel only exists as
-    dispatcherd registrations — so each beacon rides a short-lived
-    publish-only broker with no registration (which is what makes it
-    usable from the SIGTERM handler). Publishing on a broker-owned
-    autocommit connection is the deliberate divergence from the task
-    dispatch publisher's Django-connection factory: the beacon is outside
-    transactions today on PostgreSQL and needs no publish-on-commit
-    semantics. An empty recipient list during a wsrelay restart window
-    drops the beacon — the same loss profile as pg_notify with no
-    attached listener, and benign for a repeating beacon.
+    The broker is the one AWX's dispatcherd config selects for the
+    configured database (``pg_notify`` on PostgreSQL, ``sqlserver`` on
+    SQL Server), so the heartbeat uses the same transport, connection
+    settings and publishing connection as task dispatch. Publishing on
+    either broker reaches every listener on the channel. ``get_broker``
+    imports only the selected broker module, so PostgreSQL-only
+    environments never import the SQL Server driver.
     """
-    if _is_mssql():
-        # Broker stays function-local (unlike the DAB helper above, which is
-        # dependency-free and imported at module scope): this module imports
-        # pyodbc/aioodbc, which PG-only environments do not install.
-        from dispatcherd.brokers.sqlserver import Broker
-
-        broker = Broker({"connection_string": get_sql_server_notify_conn_string()})
-        try:
-            broker.broadcast(HEARTBEAT_CHANNEL, payload)
-        finally:
-            broker.close()
-    else:
-        with pg_bus_conn(new_connection=new_connection) as conn:
-            conn.notify(HEARTBEAT_CHANNEL, payload)
+    config = get_dispatcherd_config()
+    name = config["publish"]["default_broker"]
+    return get_broker(name, config["brokers"][name], default_publish_channel=HEARTBEAT_CHANNEL, **overrides)
 
 
 def wrap_broadcast_msg(group, message: str):
@@ -317,35 +289,32 @@ class WebSocketRelayManager(object):
             # but we want to know about it.
             logger.exception(f"ws_heartbeat handling exception: {e}")
 
-    async def on_ws_heartbeat_mssql(self, broker):
-        """Receive registered Service Broker heartbeats until the task is cancelled.
+    async def on_ws_heartbeat(self, broker):
+        """Receive heartbeats until the task is cancelled.
 
-        aprocess_notify registers (self-check handshake included) and its
-        own cleanup retires the dialog on generator exit; the aclose here is
-        the idempotent second line of defense, and also drops the publisher
-        pool and executor. Failure contract matches the PostgreSQL loop: a
-        broker ConnectionError (severed listener, ended conversation,
-        self-check timeout) propagates, the process exits and supervisord
-        restarts it with a fresh dialog.
+        A broker failure (severed connection, failed self-check) propagates;
+        run() then raises, the process exits and supervisord restarts it.
+        The pg_notify broker delivers its own self-check messages on a
+        private channel and leaves verifying them to the consumer (the
+        dispatcherd service does it in its main loop), so they are verified
+        here; the SQL Server broker verifies its self-checks internally.
         """
         try:
             async for channel, message in broker.aprocess_notify():
+                if channel != HEARTBEAT_CHANNEL:
+                    broker.verify_self_check(json.loads(message))
+                    continue
+                if not message:
+                    logger.warning(f"Missing payload on {channel}")
+                    continue
                 await self.handle_heartbeat_message(message)
         finally:
             await broker.aclose()
 
-    async def on_ws_heartbeat(self, conn):
-        await conn.execute(f"LISTEN {HEARTBEAT_CHANNEL}")
-        async for notif in conn.notifies():
-            if notif is None:
-                continue
-            if not notif.payload or notif.channel != HEARTBEAT_CHANNEL:
-                logger.warning(f"Unexpected channel or missing payload. {notif.channel}, {notif.payload}")
-                continue
-            await self.handle_heartbeat_message(notif.payload)
-
     async def retire_stale_registrations(self, broker):
-        """Retire registrations left behind by dead wsrelays.
+        """Retire registrations left behind by dead wsrelays (SQL Server only).
+
+        pg_notify has no registrations to leak, so this does nothing there.
 
         A SIGKILL'd wsrelay leaves its Service Broker registration; the
         database cannot know the process died, so every heartbeat keeps
@@ -363,6 +332,8 @@ class WebSocketRelayManager(object):
         loop then raises ConnectionError, the process exits and supervisord
         restarts it clean.
         """
+        if not hasattr(broker, "probe"):
+            return
         result = await broker.probe(timeout=5.0)
         stale = [
             row['instance_id']
@@ -414,12 +385,13 @@ class WebSocketRelayManager(object):
             pass
 
     def _handle_sigterm(self):
-        """Clean-shutdown hook (SQL Server only): retire then let run() return.
+        """Clean-shutdown hook: close the broker, then let run() return.
 
-        Cancelling the heartbeat task collapses the broker async-generator,
-        whose cleanup retires this wsrelay's Service Broker registration —
-        without it, every supervisord restart leaks one registration
-        (Python's default SIGTERM death runs no finally blocks).
+        Cancelling the heartbeat task closes the broker: pg_notify issues
+        UNLISTEN, and the SQL Server broker retires this wsrelay's
+        registration. Without it, every supervisord restart on SQL Server
+        leaks one registration (Python's default SIGTERM death runs no
+        finally blocks).
         """
         self._sigterm_received = True
         self.on_ws_heartbeat_task.cancel()
@@ -428,53 +400,17 @@ class WebSocketRelayManager(object):
         self.stats_mgr = RelayWebsocketStatsManager(self.local_hostname)
         self.stats_mgr.start()
 
-        if _is_mssql():
-            # function-local: dispatcherd's sqlserver module imports
-            # pyodbc/aioodbc, which PG-only environments do not install.
-            from dispatcherd.brokers.sqlserver import Broker
-
-            broker = Broker(
-                {"connection_string": get_sql_server_notify_conn_string()},
-                channels=[HEARTBEAT_CHANNEL],
-                wait_timeout_ms=1000,
-                node_id=f"{self.local_hostname}-wsrelay",
-            )
-            # Reap registrations left by previous unclean exits before this
-            # process registers itself (retire_stale_registrations never
-            # sees its own dialog — it runs before aprocess_notify starts).
-            await self.retire_stale_registrations(broker)
-            on_ws_heartbeat_task = asyncio.get_running_loop().create_task(
-                self.on_ws_heartbeat_mssql(broker),
-                name="WebSocketRelayManager.on_ws_heartbeat",
-            )
-            self.on_ws_heartbeat_task = on_ws_heartbeat_task
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, self._handle_sigterm)
-        else:
-            database_conf = deepcopy(settings.DATABASES['default'])
-            database_conf['OPTIONS'] = deepcopy(database_conf.get('OPTIONS', {}))
-
-            for k, v in settings.LISTENER_DATABASES.get('default', {}).items():
-                if k != 'OPTIONS':
-                    database_conf[k] = v
-            for k, v in settings.LISTENER_DATABASES.get('default', {}).get('OPTIONS', {}).items():
-                database_conf['OPTIONS'][k] = v
-
-            if 'PASSWORD' in database_conf:
-                database_conf['OPTIONS']['password'] = database_conf.pop('PASSWORD')
-
-            async_conn = await psycopg.AsyncConnection.connect(
-                dbname=database_conf['NAME'],
-                host=database_conf['HOST'],
-                user=database_conf['USER'],
-                port=database_conf['PORT'],
-                **database_conf.get("OPTIONS", {}),
-            )
-
-            await async_conn.set_autocommit(True)
-            on_ws_heartbeat_task = asyncio.get_running_loop().create_task(
-                self.on_ws_heartbeat(async_conn),
-                name="WebSocketRelayManager.on_ws_heartbeat",
-            )
+        broker = heartbeat_broker(channels=[HEARTBEAT_CHANNEL])
+        # Reap registrations left by previous unclean exits before this
+        # process registers itself (it runs before aprocess_notify starts,
+        # so it never sees this process's own registration).
+        await self.retire_stale_registrations(broker)
+        on_ws_heartbeat_task = asyncio.get_running_loop().create_task(
+            self.on_ws_heartbeat(broker),
+            name="WebSocketRelayManager.on_ws_heartbeat",
+        )
+        self.on_ws_heartbeat_task = on_ws_heartbeat_task
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, self._handle_sigterm)
 
         # Establishes a websocket connection to /websocket/relay on all API servers
         while True:
