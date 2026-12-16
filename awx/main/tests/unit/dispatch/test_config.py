@@ -69,6 +69,7 @@ def test_mssql_selects_sql_server_broker():
     broker = config["brokers"]["sqlserver"]
     assert broker["sync_connection_factory"] == "awx.main.dispatch.config.pyodbc_connection_from_config"
     assert broker["default_publish_channel"] == django_settings.CLUSTER_HOST_ID
+    assert broker["node_id"] == django_settings.CLUSTER_HOST_ID
     assert broker["channels"] == ['tower_broadcast_all', 'tower_settings_change', django_settings.CLUSTER_HOST_ID]
     conn_string = broker["config"]["connection_string"]
     assert "SERVER=mssql,1433" in conn_string

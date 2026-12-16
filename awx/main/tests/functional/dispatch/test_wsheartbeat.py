@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import connection
 
 from awx.main.wsrelay import HEARTBEAT_CHANNEL, WebSocketRelayManager, heartbeat_broker
@@ -71,6 +72,10 @@ async def test_wsheartbeat_round_trip(publisher, action):
             await publish_until(publisher, payload, lambda: "remote-web" not in manager.known_hosts)
             assert "remote-web" not in manager.relay_connections
             manager.stats_mgr.delete_remote_host_stats.assert_called_once_with("remote-web")
+        if hasattr(broker, "snapshot"):
+            # SQL Server: the registration is labelled as this host's wsrelay.
+            rows = await sync_to_async(publisher.snapshot)(HEARTBEAT_CHANNEL)
+            assert [row["node_id"] for row in rows] == [f"{settings.CLUSTER_HOST_ID}-wsrelay"]
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

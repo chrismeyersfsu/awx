@@ -110,6 +110,7 @@ def get_dispatcherd_config(for_service: bool = False, mock_publish: bool = False
             "config": {"connection_string": get_sql_server_notify_conn_string()},
             "sync_connection_factory": "awx.main.dispatch.config.pyodbc_connection_from_config",
             "default_publish_channel": settings.CLUSTER_HOST_ID,  # used for debugging commands
+            "node_id": settings.CLUSTER_HOST_ID,  # labels this host's registrations in the Service Broker registry
         }
         config["publish"]["default_broker"] = "sqlserver"
     else:

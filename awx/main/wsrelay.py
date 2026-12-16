@@ -38,10 +38,17 @@ def heartbeat_broker(**overrides):
     either broker reaches every listener on the channel. ``get_broker``
     imports only the selected broker module, so PostgreSQL-only
     environments never import the SQL Server driver.
+
+    Brokers that label their registrations (SQL Server's ``node_id``) get a
+    ``-wsrelay`` suffix, so this process's registration can be told apart
+    from the dispatcher's registration on the same host.
     """
     config = get_dispatcherd_config()
     name = config["publish"]["default_broker"]
-    return get_broker(name, config["brokers"][name], default_publish_channel=HEARTBEAT_CHANNEL, **overrides)
+    broker_config = dict(config["brokers"][name])
+    if broker_config.get("node_id"):
+        broker_config["node_id"] = f"{broker_config['node_id']}-wsrelay"
+    return get_broker(name, broker_config, default_publish_channel=HEARTBEAT_CHANNEL, **overrides)
 
 
 def wrap_broadcast_msg(group, message: str):
